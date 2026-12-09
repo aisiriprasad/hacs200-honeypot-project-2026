@@ -1,0 +1,58 @@
+#!/bin/bash
+
+if [ $# -ne 4 ]; then
+    echo "Usage: $0 [container] [profile] [config-file] [process-name]"
+    exit 1
+fi
+
+container="$1"
+profile="$2"
+config="$3"
+process="$4"
+
+# Creates a log file for each container
+logFile="/root/MITM_data/logFiles/$process.log"
+
+mkdir -p /root/MITM_data/logFiles
+config="${config%.js}"
+
+# Check that the config file exists
+if [ ! -f "/root/honeypots/MITM/config/$config.js" ]; then
+    echo "ERROR: Config file not found: /root/honeypots/MITM/config/$config.js"
+    exit 1
+fi
+
+echo "Ensuring container $container is running and applying SSH configuration..."
+lxc start "$container" 2>/dev/null
+sleep 5
+
+cloud-init status --wait
+(lxc exec "$container" -- sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config) && echo "password authentcation part of config done"
+(lxc exec "$container" -- sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication no/' /etc/ssh/sshd_config) && echo "pubkey aunthentication part done"
+(lxc exec "$container" -- sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config) && echo "permit root login done"
+(lxc exec "$container" -- rm /etc/ssh/sshd_config.d/60-cloudimg-settings.conf) && echo "Removed files"
+(lxc exec "$container" -- systemctl restart ssh 2>/dev/null) && echo "SSH restarted"
+
+hostname="gamsapi"
+sudo lxc exec "$container" -- bash -c "hostname '$hostname'"
+#sudo lxc exec "$container" -- hostnamectl set-hostname "$hostname"
+sudo lxc exec "$container" -- bash -c "echo '$hostname' > /etc/hostname"
+
+sleep 10
+
+if screen -ls | grep -q "\.$process"; then
+    screen -S "$process" -X quit
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - Existing $process stopped."
+fi
+
+	screen -dmS "$process" -L -Logfile "$logFile" bash -c 'cd /root/honeypots/MITM && exec node /root/honeypots/MITM/mitm/index.js "$0"' "$config"
+  #screen -L -dmS "$process" bash -c 'cd /root/honeypots/MITM && exec node /root/honeypots/MITM/mitm/index.js "$0"' "$config"  
+
+    sleep 1
+
+    if screen -ls | grep -q "\.$process"; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - $process started for $container using profile $profile and config $config."
+    else
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - ERROR: Screen session failed to start. Check config for errors."
+        exit 1
+    fi
