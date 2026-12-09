@@ -1,0 +1,40 @@
+#!/bin/bash
+
+# Idle/session timeout monitor
+
+if [ "$#" -ne 5 ]; then
+    echo "Usage: $0 seconds lastActivity sessionStart cutoff container" >&2
+    exit 1
+fi
+
+SECONDS_NOW="$1"
+lastActivity="$2"
+sessionStart="$3"
+cutoff="$4"
+container="$5"
+
+echo "DEBUG: Idle=$((SECONDS_NOW - lastActivity))s, total=$((SECONDS_NOW - sessionStart))s"
+
+# Idle timeout: 60 seconds
+if [ "$((SECONDS_NOW - lastActivity))" -ge 60 ]; then
+    echo "Idle timeout reached; disconnecting attacker"
+
+    if ! lxc exec "$container" -- pkill -KILL -f 'sshd: [^ ]+@'; then
+        echo "Warning: SSH process termination command failed." >&2
+    fi
+
+    exit 2
+fi
+
+# Total session timeout: 5 minutes
+if [ "$SECONDS_NOW" -ge "$cutoff" ]; then
+    echo "5-minute session limit reached; disconnecting attacker"
+
+    if ! lxc exec "$container" -- pkill -KILL -f 'sshd: [^ ]+@'; then
+        echo "Warning: SSH process termination command failed." >&2
+    fi
+
+    exit 3
+fi
+
+exit 0
