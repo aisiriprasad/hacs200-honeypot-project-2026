@@ -1,0 +1,249 @@
+#!/bin/bash
+
+set -u
+
+if [ "$#" -ne 4 ]; then
+    echo "Usage: $0 [container] [profile] [config file] [MITM process]"
+    exit 1
+fi
+
+container="$1"
+profile="$2"
+config="$3"
+process="$4"
+
+dataDir="/root/MITM_data"
+loginFile="$dataDir/logins/$container.txt"
+logFile="$dataDir/logFiles/$process.log"
+parsed="$dataDir/parsedFiles"
+timeoutDir="$dataDir/incoming"
+gzippedDir="$timeoutDir/gzipped"
+
+IDLE_LIMIT=60
+SESSION_LIMIT=300
+RETRY_DELAY=5
+POLL_INTERVAL=0.05
+
+compress_log() {
+      local file="$1"
+    local filename
+    local destination
+
+    [[ -f "$file" ]] || return 0
+
+    filename=$(basename "$file")
+    destination="$gzippedDir/${filename}.gz"
+
+    if [[ -e "$destination" ]]; then
+        echo "WARNING: Compressed file already exists; skipping: $destination"
+        return 1
+    fi
+
+    if gzip -1 -kc "$file" > "$destination"; then
+        echo "Compressed copy saved: $destination"
+    else
+        rm -f "$destination"
+        echo "WARNING: Compression failed: $file"
+        return 1
+    fi
+}
+
+case "$process" in
+    hp1mitm|hp2mitm|hp3mitm|hp4mitm) ;;
+    *)
+        echo "Error: Invalid MITM process: $process"
+        exit 1
+        ;;
+esac
+
+mkdir -p "$dataDir/logins" "$dataDir/logFiles" \
+    "$parsed" "$timeoutDir" "$gzippedDir" || exit 1
+
+exec 3>&1 4>&2
+while true; do
+    timestamp=$(date '+%Y%m%d_%H%M%S')
+    sessionLog="$timeoutDir/${container}_${process}_${timestamp}_$$.log"
+
+    # Record all script output in this session's file and terminal.
+    exec > >(tee -a "$sessionLog") 2>&1
+
+    echo "=================================================="
+    echo "Session record started: $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Container: $container"
+    echo "Profile: $profile"
+    echo "Config: $config"
+    echo "Process: $process"
+    echo "Session record: $sessionLog"
+    echo "=================================================="
+
+    echo "Setting up environment for container: $container..."
+
+    if ! recycleOutput=$(sudo /home/aces/recycleTest \
+        "$container" "$profile" "$config" "$process"); then
+        echo "Container recycling failed; retrying in ${RETRY_DELAY}s."
+        sleep "$RETRY_DELAY"
+        continue
+    fi
+
+    printf '%s\n' "$recycleOutput"
+
+    configuration=$(printf '%s\n' "$recycleOutput" |
+        grep -E '^[1-6]$' | tail -n 1)
+
+    if [[ ! "$configuration" =~ ^[1-6]$ ]]; then
+      echo "ERROR: Could not determine configuration number."
+       sleep "$RETRY_DELAY"
+       continue
+    fi
+
+   # if ! sudo /home/aces/createTest \
+    #    "$container" "$profile" "$config" "$process"; then
+    #    echo "Environment setup failed; retrying."
+    #    sleep "$RETRY_DELAY"
+    #    continue
+   # fi
+   
+
+
+   # touch "$loginFile" "$logFile" || exit 1
+   # : > "$loginFile"
+   # logPosition=$(stat -c %s "$logFile" 2>/dev/null || echo 0)
+
+   touch "$loginFile" "$logFile" || exit 1
+: > "$loginFile"
+logPosition=$(stat -c %s "$logFile" 2>/dev/null || echo 0)
+
+if ! sudo /home/aces/createTest \
+    "$container" "$profile" "$config" "$process"; then
+    echo "Environment setup failed; retrying."
+    sleep "$RETRY_DELAY"
+    continue
+fi
+
+    echo "Waiting for attacker connection..."
+
+    connected=0
+    reason=""
+    startMs=0
+    activityMs=0
+    lastDebugIdle=-1
+    lastDebugTotal=-1
+
+    while true; do
+        currentLogSize=$(stat -c %s "$logFile" 2>/dev/null || echo 0)
+
+        # Recover if the MITM log is truncated or rotated.
+        if (( currentLogSize < logPosition )); then
+            logPosition=0
+        fi
+
+        if (( currentLogSize > logPosition )); then
+            newLogData=$(tail -c "+$((logPosition + 1))" "$logFile")
+
+            while IFS= read -r line; do
+                if [[ "$line" == *"Attacker connected:"* ]] &&
+                   (( connected == 0 )); then
+                    connected=1
+                    startMs=$(date +%s%3N)
+                    activityMs=$startMs
+
+                    echo "The Attacker has Connected"
+                    echo "DEBUG: Idle=0s, total=0s"
+                    lastDebugIdle=0
+                    lastDebugTotal=0
+                    continue
+                fi
+
+                if (( connected == 1 )); then
+                    # Reset idle time on each logged keystroke.
+                    if [[ "$line" == *"Attacker Keystroke:"* ||
+                          "$line" == *"line from reader:"* ]]; then
+                        activityMs=$(date +%s%3N)
+                    fi
+
+                    if [[ "$line" == *"Attacker closed the connection"* || 
+                      "$line" == *"Attacker closed connection"* ]]; then
+                        reason="attacker disconnect"
+                        break
+                    fi
+                fi
+            done <<< "$newLogData"
+
+            logPosition=$currentLogSize
+        fi
+
+        if [[ -n "$reason" ]]; then
+            break
+        fi
+
+        if (( connected == 0 )); then
+            sleep "$POLL_INTERVAL"
+            continue
+        fi
+
+        nowMs=$(date +%s%3N)
+        idle=$(( (nowMs - activityMs) / 1000 ))
+        total=$(( (nowMs - startMs) / 1000 ))
+
+       # if (( idle != lastDebugIdle || total != lastDebugTotal )); then
+        #    echo "DEBUG: Idle=${idle}s, total=${total}s"
+         #   lastDebugIdle=$idle
+          #  lastDebugTotal=$total
+      #  fi
+
+        if (( idle >= IDLE_LIMIT )); then
+            reason="idle timeout"
+            echo "Idle timeout reached; disconnecting attacker."
+
+            sudo lxc exec "$container" -- \
+                pkill -KILL -f 'sshd: [^ ]+@' || true
+            break
+        fi
+
+        if (( total >= SESSION_LIMIT )); then
+            reason="maximum session duration"
+            echo "Five-minute session limit reached; disconnecting attacker."
+
+            sudo lxc exec "$container" -- \
+                pkill -KILL -f 'sshd: [^ ]+@' || true
+            break
+        fi
+
+        sleep "$POLL_INTERVAL"
+    done
+
+    echo "Session ended: ${reason:-unknown}"
+    echo "The Attacker has Disconnected"
+    echo "Session end time: $(date '+%Y-%m-%d %H:%M:%S')"
+
+    # Save a separate snapshot of the MITM log for this session.
+    snapshot="$timeoutDir/${container}_${process}_mitm_$(date '+%Y%m%d_%H%M%S')_$$.log"
+    if cp "$logFile" "$snapshot"; then
+        echo "MITM log snapshot saved: $snapshot"
+        compress_log "$snapshot" || \
+        echo "WARNING: MITM snapshot remains uncompressed."
+    else
+        echo "WARNING: Could not save MITM log snapshot."
+    fi
+
+    sleep 1
+
+    if sudo /home/aces/extractMe \
+        "$logFile" "$parsed" "$process" "$configuration"; then
+        echo "Extraction completed."
+    else
+        status=$?
+        echo "WARNING: Extraction failed with status $status."
+    fi
+
+    echo "Session record saved to: $sessionLog"
+
+    # Close the session log before compression.
+    exec 1>&3 2>&4
+
+    compress_log "$sessionLog" || \
+    echo "WARNING: Session log remains uncompressed."
+
+     echo "--------------Restarting---------------"
+     sleep 1
+done
