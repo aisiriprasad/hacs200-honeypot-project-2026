@@ -1,0 +1,308 @@
+# script for slackbot!! current but subject to change
+# lives in /opt/waxbot/bot.py
+
+import os, re, json, subprocess, threading, time, logging
+from slack_bolt import App
+from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+logging.basicConfig(level=logging.INFO)
+app = App(token=os.environ["SLACK_BOT_TOKEN"])
+CHANNEL = os.environ["WAXBOT_CHANNEL_ID"]
+PREFIX = os.environ.get("WATCH_PREFIX", "")
+POLL = int(os.environ.get("POLL_SECONDS", "30"))
+
+# ---- log watching settings (set in /opt/waxbot/.env) ----
+LOG_PATH = os.environ.get("MITM_LOG", "")
+SESSION_LIMIT = int(os.environ.get("SESSION_LIMIT", "300"))   # seconds inside the container before alerting (5 min)
+RATE_LIMIT = int(os.environ.get("RATE_LIMIT", "30"))          # max 1 alert per rule per N seconds
+
+# ---------------------------------------------------------------- helpers
+def sh(cmd, timeout=20):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return (r.stdout + r.stderr).strip()
+
+def post(text, thread_ts=None):
+    app.client.chat_postMessage(channel=CHANNEL, text=text, thread_ts=thread_ts)
+
+def clean(s, n=200):
+    # log text is attacker-controlled: neutralize Slack formatting, links and mentions
+    s = s.replace("`", "'").replace("<", "\u2039").replace(">", "\u203a").replace("@", "@\u200b")
+    return s[:n]
+
+def fmt_dur(sec):
+    sec = int(sec)
+    return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
+
+# ---------------------------------------------------------------- container monitor
+def containers():
+    out = sh(["lxc", "list", "--format", "json"])
+    return {c["name"]: c["status"] for c in json.loads(out)
+            if c["name"].startswith(PREFIX)}
+
+def monitor():
+    known = None
+    while True:
+        try:
+            now = containers()
+            if known is not None:
+                for n, s in now.items():
+                    if n not in known:
+                        post(f":new: `{n}` created ({s})")
+                    elif known[n] != s:
+                        post(f":arrows_counterclockwise: `{n}`: {known[n]} \u2192 {s}")
+                for n in known:
+                    if n not in now:
+                        post(f":wastebasket: `{n}` removed")
+            known = now
+        except Exception:
+            logging.exception("monitor error")
+        time.sleep(POLL)
+
+# ---------------------------------------------------------------- MITM log watcher
+# Log format:  2026-04-12 20:07:43.686 - [Debug] [Auth] Valid credentials ...
+LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+) - \[(\w+)\] ?(.*)$")
+STARTED     = re.compile(r"server for (\S+) listening on \S+:(\d+)")
+CONNECTED   = re.compile(r"\[Connection\] Attacker connected: (\S+)(?: \| Client Identification: (.*))?")
+CLOSED      = re.compile(r"\[Connection\] Attacker closed connection")
+CREDS       = re.compile(r'\[Auto Access\] Adding the following credentials: "([^"]*)"')
+INSIDE      = re.compile(r"\[LXC-Auth\] Attacker authenticated and is inside container")
+COMMAND     = re.compile(r"\[SHELL\] line from reader: (.*)$")   # the full command, one line per command
+
+# Rules run on the full command text only (not on per-keystroke lines)
+RULES = [
+    ("download", ":inbox_tray:", "Download command",
+     re.compile(r"\b(wget|curl|tftp|ftpget|scp|sftp|fetch)\b", re.I)),
+    ("sudo", ":warning:", "sudo attempt",
+     re.compile(r"\bsudo\b", re.I)),
+]
+
+lock = threading.Lock()
+sess = {"ip": None, "connected": None, "inside": None, "user": None, "cmds": 0, "alerted": False}
+state = {"pending_err": False}
+last_alert = {}
+suppressed = {}
+
+def rate_limited_alert(rule, text):
+    now = time.time()
+    if now - last_alert.get(rule, 0) < RATE_LIMIT:
+        suppressed[rule] = suppressed.get(rule, 0) + 1
+        return
+    extra = ""
+    if suppressed.get(rule):
+        extra = f" (+{suppressed[rule]} more since the last alert)"
+        suppressed[rule] = 0
+    last_alert[rule] = now
+    post(text + extra)
+
+def reset_session():
+    sess.update(ip=None, connected=None, inside=None, user=None, cmds=0, alerted=False)
+
+def check_session():
+    """Return an alert message if the attacker has been inside longer than SESSION_LIMIT."""
+    with lock:
+        if sess["inside"] is None or sess["alerted"]:
+            return None
+        elapsed = time.time() - sess["inside"]
+        if elapsed < SESSION_LIMIT:
+            return None
+        sess["alerted"] = True
+        return (f":hourglass_flowing_sand: Attacker `{clean(sess['ip'] or '?', 40)}` has been inside the "
+                f"container for over {fmt_dur(SESSION_LIMIT)} ({sess['cmds']} commands so far)")
+
+def session_watch():
+    while True:
+        try:
+            msg = check_session()
+            if msg:
+                post(msg)
+        except Exception:
+            logging.exception("session watch error")
+        time.sleep(10)
+
+def handle_line(line):
+    m = LINE.match(line)
+    if not m:                                   # continuation line of a multi-line entry
+        if state["pending_err"]:
+            state["pending_err"] = False
+            if "EADDRINUSE" in line:
+                port = line.rsplit(":", 1)[-1].strip()
+                post(f":x: MITM failed to start: port `{clean(port, 10)}` already in use (old instance still running?)")
+            else:
+                post(f":x: MITM error: `{clean(line)}`")
+        return
+    state["pending_err"] = False
+    _, level, msg = m.groups()
+
+    s = STARTED.search(msg)
+    if s:
+        with lock:
+            reset_session()
+        post(f":rocket: MITM up for `{clean(s.group(1), 40)}` on port `{clean(s.group(2), 10)}`")
+        return
+    if level == "Error" and msg.startswith("Exception occurred"):
+        state["pending_err"] = True
+        return
+    if msg.startswith("Exiting"):
+        with lock:
+            reset_session()
+        return
+
+    c = CONNECTED.search(msg)
+    if c:
+        with lock:
+            # a new connection must not wipe tracking of an attacker already inside
+            if sess["inside"] is None:
+                reset_session()
+                sess.update(ip=c.group(1), connected=time.time())
+        return                                   # no alert on connect
+
+    c = CREDS.search(msg)
+    if c:
+        with lock:
+            sess["user"] = c.group(1).split(":", 1)[0]     # username only; the password stays in the log
+        return
+
+    if INSIDE.search(msg):
+        with lock:
+            sess["inside"] = time.time()           # no alert on entry; starts the 5-minute timer
+        return
+
+    if CLOSED.search(msg):
+        with lock:
+            reset_session()                        # no alert on exit
+        return
+
+    c = COMMAND.search(msg)
+    if c:
+        cmd = c.group(1)
+        with lock:
+            sess["cmds"] += 1
+            ip = sess["ip"]
+        for name, icon, label, rx in RULES:
+            if rx.search(cmd):
+                rate_limited_alert(name, f"{icon} *{label}* from `{clean(ip or '?', 40)}`: `{clean(cmd)}`")
+                break
+        return
+
+    if level in ("Warn", "Error"):
+        rate_limited_alert("warn", f":warning: [{level}] `{clean(msg)}`")
+
+def tail(path):
+    f = open(path)
+    f.seek(0, 2)
+    ino = os.fstat(f.fileno()).st_ino
+    while True:
+        line = f.readline()
+        if line:
+            yield line.rstrip("\n")
+            continue
+        time.sleep(1)
+        try:
+            if os.stat(path).st_ino != ino:      # log rotated: reopen
+                f.close()
+                f = open(path)
+                ino = os.fstat(f.fileno()).st_ino
+        except FileNotFoundError:
+            pass
+
+def watch_log():
+    while True:
+        try:
+            for line in tail(LOG_PATH):
+                try:
+                    handle_line(line)
+                except Exception:
+                    logging.exception("bad log line: %r", line[:200])
+        except FileNotFoundError:
+            time.sleep(5)
+        except Exception:
+            logging.exception("log watch error")
+            time.sleep(5)
+
+# ---------------------------------------------------------------- MITM process registry watcher
+REG = "/var/lib/waxbot/honeypots.tsv"
+
+def registry():
+    try:
+        rows = [l.rstrip("\n").split("\t") for l in open(REG) if l.strip()]
+    except FileNotFoundError:
+        return []
+    return [r for r in rows if len(r) == 4]   # process, container, profile, config
+
+def mitm_alive(config):
+    pat = "mitm/index.js " + re.escape(config)
+    return subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode == 0
+
+def container_state(name):
+    out = sh(["lxc", "list", name, "--format", "json"])
+    for c in json.loads(out):
+        if c["name"] == name:
+            return c["status"]
+    return "Missing"
+
+def watch_honeypots():
+    last = {}
+    while True:
+        try:
+            for process, container, profile, config in registry():
+                st = (mitm_alive(config), container_state(container))
+                if last.get(process) not in (None, st):
+                    alive, cstate = st
+                    if not alive:
+                        post(f":rotating_light: MITM `{process}` is NOT running (container `{container}`: {cstate})")
+                    elif cstate != "Running":
+                        post(f":warning: Container `{container}` for `{process}` is {cstate}")
+                    else:
+                        post(f":white_check_mark: `{process}` / `{container}` healthy again")
+                elif last.get(process) is None and not st[0]:
+                    post(f":rotating_light: MITM `{process}` is NOT running (container `{container}`)")
+                last[process] = st
+        except Exception:
+            logging.exception("honeypot watch error")
+        time.sleep(POLL)
+
+# ---------------------------------------------------------------- Slack commands
+@app.event("app_mention")
+def on_mention(event, say):
+    if event["channel"] != CHANNEL:
+        return
+    words = event.get("text", "").split()[1:]
+    cmd = words[0].lower() if words else "help"
+    name = words[1] if len(words) > 1 else None
+    ts = event.get("thread_ts") or event["ts"]
+    live = containers()
+
+    if cmd == "list":
+        msg = "\n".join(f"\u2022 `{n}`: {s}" for n, s in live.items()) or "No containers."
+    elif cmd == "session":
+        with lock:
+            if sess["ip"] is None:
+                msg = "No active attacker session."
+            elif sess["inside"] is None:
+                msg = f"Attacker `{clean(sess['ip'], 40)}` is connected but not inside the container."
+            else:
+                msg = (f"Attacker `{clean(sess['ip'], 40)}` inside for {fmt_dur(time.time() - sess['inside'])}, "
+                       f"{sess['cmds']} commands.")
+    elif cmd in ("status", "logs"):
+        if name not in live:
+            msg = f"Unknown container. Try: {', '.join(live) or 'none running'}"
+        elif cmd == "status":
+            msg = "```" + sh(["lxc", "info", name])[:2800] + "```"
+        else:
+            msg = "```" + sh(["lxc", "exec", name, "--", "journalctl", "-n", "30",
+                              "--no-pager"])[-2800:] + "```"
+    else:
+        msg = "Commands: `list`, `session`, `status NAME`, `logs NAME`"
+    say(text=msg, thread_ts=ts)
+
+@app.event("message")
+def ignore_messages():
+    pass
+
+if __name__ == "__main__":
+    threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=watch_honeypots, daemon=True).start()
+    if LOG_PATH:
+        threading.Thread(target=watch_log, daemon=True).start()
+        threading.Thread(target=session_watch, daemon=True).start()
+    SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()
