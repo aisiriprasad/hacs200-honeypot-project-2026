@@ -1,0 +1,30 @@
+#!/bin/bash
+
+if [ "$#" -ne 5 ]; then
+    echo "Usage: $0 seconds lastActivity sessionStart cutoff container"
+    exit 1
+fi
+
+SECONDS_NOW=$1
+lastActivity=$2
+sessionStart=$3
+cutoff=$4
+container=$5
+
+echo "DEBUG: Idle=$((SECONDS_NOW - lastActivity))s, total=$((SECONDS_NOW - sessionStart))s"
+
+# Idle timeout: 60 seconds
+if (( SECONDS_NOW - lastActivity >= 60 )); then
+    echo "Idle timeout reached; disconnecting attacker"
+    lxc exec "$container" -- pkill -KILL -f 'sshd: [^ ]+@'
+    exit 2
+fi
+
+# Total session timeout
+if (( SECONDS_NOW >= cutoff )); then
+    echo "5-minute session limit reached; disconnecting attacker"
+    lxc exec "$container" -- pkill -KILL -f 'sshd: [^ ]+@'
+    exit 3
+fi
+
+exit 0
