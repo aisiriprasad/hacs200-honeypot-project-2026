@@ -1,0 +1,173 @@
+#!/bin/bash
+
+set -u
+
+if [ "$#" -ne 4 ]; then
+    echo "Usage: $0 [log file] [parsed directory] [MITM process] [configuration]"
+    exit 1
+fi
+
+logFile="$1"
+parsed="$2"
+process="$3"
+configuration="$4"
+
+case "$process" in
+    hp1mitm|hp2mitm|hp3mitm|hp4mitm) ;;
+    *)
+        echo "Error: Invalid MITM process: $process"
+        exit 1
+        ;;
+esac
+
+if ! [[ "$configuration" =~ ^[1-6]$ ]]; then
+    echo "Error: Invalid configuration."
+    exit 1
+fi
+
+if [ ! -f "$logFile" ]; then
+    echo "Error: Log file not found: $logFile"
+    exit 1
+fi
+
+mkdir -p "$parsed" || exit 1
+
+csvFile="$parsed/$process.csv"
+
+exec 9>"$parsed/$process.lock"
+flock -x 9 || exit 1
+
+python3 - "$logFile" "$csvFile" "$process" "$configuration" <<'PYTHON'
+import csv
+import json
+import os
+import sys
+import gzip
+from datetime import datetime
+
+log_file, csv_file, process, configuration = sys.argv[1:]
+
+def parse_timestamp(line):
+    stamp = line[:23].strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(stamp, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+try:
+    if log_file.endswith(".gz"):
+        with gzip.open(log_file, "rt", errors="replace") as f:
+            lines = f.readlines()
+    else:
+        with open(log_file, "r", errors="replace") as f:
+            lines = f.readlines()
+
+except OSError as exc:
+    sys.exit(f"Error reading MITM log: {exc}")
+
+# Find connection events and select the latest one.
+connections = [
+    i for i, line in enumerate(lines)
+    if "Attacker connected:" in line
+]
+
+if not connections:
+    sys.exit("Error: No attacker connection found in the MITM log.")
+
+start_index = connections[-1]
+connected_line = lines[start_index]
+connected_at = parse_timestamp(connected_line)
+
+if connected_at is None:
+    sys.exit("Error: Could not parse connection timestamp.")
+
+attacker_info = connected_line.split("Attacker connected:", 1)[1].strip()
+attacker_ip = attacker_info.split()[0] if attacker_info else "unknown"
+
+# Find the disconnect associated with this connection.
+end_index = len(lines)
+disconnected_at = None
+
+for i in range(start_index + 1, len(lines)):
+    if "Attacker connected:" in lines[i]:
+        end_index = i
+        break
+
+    if (
+        "Attacker closed the connection" in lines[i]
+        or "Attacker closed connection" in lines[i]
+      ):
+        disconnected_at = parse_timestamp(lines[i])
+        end_index = i
+        break
+
+if disconnected_at is None:
+    disconnected_at = datetime.now()
+    print(
+        "Warning: No disconnect timestamp found; using extraction time.",
+        file=sys.stderr
+    )
+
+if disconnected_at < connected_at:
+    sys.exit("Error: Disconnect timestamp precedes connection timestamp.")
+
+duration = (disconnected_at - connected_at).total_seconds()
+
+# Extract commands from the selected session only.
+commands = []
+
+for line in lines[start_index + 1:end_index]:
+    if "line from reader:" in line:
+        command = line.split("line from reader:", 1)[1]
+        if command.startswith(" "):
+            command = command[1:]
+        commands.append(command.rstrip("\r\n"))
+
+new_file = (
+    not os.path.exists(csv_file)
+    or os.path.getsize(csv_file) == 0
+)
+
+try:
+    with open(csv_file, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+
+        if new_file:
+            writer.writerow([
+                "process",
+                "configuration",
+                "connected_at",
+                "disconnected_at",
+                "duration_seconds",
+                "attacker_ip",
+                "command_count",
+                "commands"
+            ])
+
+        writer.writerow([
+            process,
+            configuration,
+            connected_at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            disconnected_at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            f"{duration:.3f}",
+            attacker_ip,
+            len(commands),
+            json.dumps(commands)
+        ])
+except OSError as exc:
+    sys.exit(f"Error writing CSV: {exc}")
+
+print("Completed parsing:", csv_file)
+print("Session duration:", f"{duration:.3f}", "seconds")
+print("Commands recorded:", len(commands))
+PYTHON
+
+status=$?
+
+if [ "$status" -ne 0 ]; then
+    echo "Error: CSV extraction failed."
+    exit "$status"
+fi
