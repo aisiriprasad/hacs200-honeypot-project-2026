@@ -1,0 +1,11 @@
+# slack script #2 for tokens and paths to log file
+# lives in /opt/waxbot/.env
+SLACK_BOT_TOKEN=xoxb-9013941939046-12230942826087-puA5hiW5kXNvSwJaXrB7v77T
+SLACK_APP_TOKEN=xapp-1-A0C783BFQGJ-12412082965601-d85d2806bb284820b4a0f1e9d60d20099dc4c6d03ec62913047a99e7a16bd374
+WAXBOT_CHANNEL_ID=C0C720TK1NF
+POLL_SECONDS=30
+#will change to commented log path once testing is over and log files work
+#MITM_LOG=/root/MITM_data/logFiles/mitmFile
+
+#this log is only for testing
+MITM_LOG=/home/aces/fake_log_slack_test
