@@ -1,0 +1,147 @@
+#!/bin/bash
+
+if [ $# -ne 4 ]
+then
+    echo "Usage: $0 [container name] [profile name] [config file name] [MITM process name]"
+    exit 1
+fi
+
+container="$1"
+profile="$2"
+config="$3"
+process="$4"
+
+loginFile="/root/MITM_data/logins/$container.txt"
+logFile="/root/MITM_data/logFiles/$process.log"
+parsed="/root/MITM_data/parsedFiles"
+#allData="/root/MITM_data/logFiles/mitmFileAll"
+
+# Makes the parsedFiles directory if it does not already exist
+mkdir -p "$parsed"
+
+
+
+while true;
+do
+  echo "Setting up environment for container: $container..."
+  
+  # Calls the recycle_script to randomize and launch containers
+  recycleOutput=$(sudo /home/aces/recycleTest "$container" "$profile" "$config" "$process") || exit 1
+  echo "$recycleOutput"
+  configuration=$(echo "$recycleOutput" | tail -n 1)
+  
+  # Calls the create_script to apply the SSH configs and start MITM screenings
+  sudo /home/aces/createTest "$container" "$profile" "$config" "$process" || exit 1
+
+  # Clear old login data from previous sessions safely
+  > "$loginFile"
+  # Clear log file completely right before tracking starts to avoid historical data leaks
+  # cat "$logFile" >> "$allData"
+  > "$logFile"
+
+  echo "Waiting for attacker connection..."
+  # Continuously checking if the attacker has connected
+  while [ ! -s "$loginFile" ]
+  do
+    sleep 1
+  done
+
+  echo "The Attacker has Connected"
+  
+  # Start fresh timers for this individual session
+  SECONDS=0
+  sessionStart=$SECONDS
+  lastActivity=$SECONDS
+
+  # Track initial log state (should be 0 since we cleared it above)
+  logPosition=$(stat -c %s "$logFile" 2>/dev/null || echo 0)
+  cutoff=$((sessionStart + 300))
+
+
+ while true; do
+    ./idle_script "$SECONDS" "$lastActivity" "$sessionStart" "$cutoff" "$container"
+    status=$?
+
+    if (( status != 0 )); then
+        break
+    fi
+
+    sleep 1
+done
+
+
+
+while true;
+  do
+    # Get the current log size
+    currentLogSize=$(stat -c %s "$logFile" 2>/dev/null || echo 0)
+
+    # Handle log truncation gracefully
+    if [ "$currentLogSize" -lt "$logPosition" ]; then
+      logPosition=$currentLogSize
+    fi
+
+    # Read only data appended since the previous check
+    if [ "$currentLogSize" -gt "$logPosition" ]; then
+      newLogData=$(tail -c +$((logPosition + 1)) "$logFile")
+
+      # Check only *new* entries for a disconnect message
+      if printf '%s\n' "$newLogData" | grep -q "Attacker closed connection"; then
+        echo "Attacker closed the connection via log status."
+        break
+      fi
+
+      # New log data resets the idle timer
+      if [ -n "$newLogData" ]; then
+        lastActivity=$SECONDS
+      fi
+
+     logPosition=$currentLogSize
+    fi
+
+  done
+
+  # if !idle_script SECONDS lastActivity sessionStart; then
+  #   break
+ # fi
+ # if ! ./idle_script "$SECONDS" "$lastActivity" "$sessionStart"; then
+  #  break
+#fi
+#    If we wanted to see how the seconds are tracked:
+   # echo "DEBUG: Idle=$((SECONDS - lastActivity))s, total=$((SECONDS - sessionStart))s"
+
+
+
+    # Idle timeout check: 60 seconds
+  #  if [ $((SECONDS - lastActivity)) -ge 60 ]; then
+    #  echo "Idle timeout reached; disconnecting attacker"
+    #  lxc exec "$container" -- pkill -KILL -f 'sshd: [^ ]+@'
+    #  sleep 3
+    #  break
+   # fi
+
+    # Total session timeout check: 5 minutes
+  #  if [ "$SECONDS" -ge "$cutoff" ]; then
+    #  echo "5-minute session limit reached; disconnecting attacker"
+   #   lxc exec "$container" -- pkill -KILL -f 'sshd: [^ ]+@'
+  #    sleep 3
+ #     break
+#   fi
+
+#    sleep 1
+#  done
+#
+
+
+  echo "The Attacker has Disconnected"
+
+  # Calling the extract script to pull data before recycling
+  sudo /home/aces/extract_script "$logFile" "$parsed" "$process" "$configuration" || exit 1
+  sleep 1
+
+  echo "--------------Restarting---------------"
+  sleep 1
+
+done
+
+exit 67
