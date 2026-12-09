@@ -1,0 +1,93 @@
+#!/bin/bash
+
+if [ $# -ne 4 ]
+then
+  echo "Usage: $0 [container-name] [profile-name] [config-file] [process-name]"
+  exit 1
+fi
+
+container=$1
+profile=$2
+config=$3
+process=$4
+
+# Timer
+startTimer=$(date +%s%N)
+
+# Stop and delete current container
+if lxc info "$container" >/dev/null 2>&1
+then
+    lxc stop "$container" --force 2>/dev/null
+    lxc delete "$container" 2>/dev/null
+fi
+
+# Stop Screen session
+sudo screen -S "$process" -X quit 2>/dev/null
+
+# Random configuration
+config=$((RANDOM % 6 + 1))
+
+configName=""
+
+# Select and launch configuration
+if [ "$config" -eq 1 ]
+then
+    configName="Control"
+    image="control"
+
+elif [ "$config" -eq 2 ]
+then
+    configName="Banner Only"
+    image="banner_only"
+
+elif [ "$config" -eq 3 ]
+then
+    configName="No Banner + Nessus Footprint"
+    image="nessus_footprint"
+
+elif [ "$config" -eq 4 ]
+then
+    configName="Banner + Nessus Footprint"
+    image="nessus_footprint_banner"
+
+elif [ "$config" -eq 5 ]
+then
+    configName="No Banner + Nessus Installed"
+    image="nessus_installed"
+
+else
+    configName="Banner + Nessus Installed"
+    image="nessus_banner"
+fi
+
+# Check launch result
+if ! lxc launch "$image" "$container" -p "$profile"; then
+    echo "ERROR: Failed to launch container with profile $profile."
+    exit 1
+fi
+
+# Firewall rules (avoid duplicates)
+#sudo iptables -N honeypot 2>/dev/null
+
+#if ! sudo iptables -C honeypot -j ACCEPT 2>/dev/null
+#then
+#    sudo iptables -A honeypot -j ACCEPT
+#fi
+
+#if ! sudo iptables -C FORWARD -j honeypot 2>/dev/null
+#then
+#    sudo iptables -A FORWARD -j honeypot
+#fi
+
+# Calculate recycling time
+end=$(date +%s%N)
+timeTotal=$(( (end - startTimer) / 1000000 ))
+
+# Log results
+echo "$timeTotal | Container: $container | Configuration: $config | Name: $configName" >> recycle_log.txt
+
+echo "Recycling complete."
+echo "Selected configuration: $configName"
+echo "Recycle time: ${timeTotal} ms"
+
+echo "$config"
